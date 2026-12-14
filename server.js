@@ -8,7 +8,7 @@ const CONFIG = {
   port: process.env.PORT || 4000,
   novapayBaseUrl: (process.env.NOVAPAY_BASE_URL || "https://novapay-upi-gateway.onrender.com").replace(/\/+$/, ""),
   novapayApiKey: process.env.NOVAPAY_API_KEY || "np_live_merchant_demo_key_01",
-  webhookSecret: process.env.NOVAPAY_WEBHOOK_SECRET || "change_this_webhook_secret",
+  webhookSecret: process.env.WEBHOOK_SECRET || process.env.NOVAPAY_WEBHOOK_SECRET || "change_this_webhook_secret",
   gameBaseUrl: (process.env.GAME_BASE_URL || "").replace(/\/+$/, ""),
 };
 
@@ -22,7 +22,7 @@ const players = {
   },
 };
 
-const pendingOrders = new Map(); // order_id -> { playerId, amount, merchantOrderId, status }
+const pendingOrders = new Map(); // order_id -> { playerId, amount, merchantOrderId, status, deeplink, checkoutUrl }
 const processedKeys = new Set();
 
 function addLog(player, message) {
@@ -44,6 +44,18 @@ function verifySignature(payload, secret) {
   const expected = crypto.createHmac("sha256", secret).update(canonical).digest("hex");
   if (expected.length !== String(payload.sign).length) return false;
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(payload.sign)));
+}
+
+function buildCheckoutUrl(orderId, merchantOrderId, amount, deeplink) {
+  if (deeplink && /^https?:\/\//i.test(deeplink)) {
+    return deeplink;
+  }
+  const params = new URLSearchParams({
+    order_id: orderId || "",
+    merchant_order_id: merchantOrderId || "",
+    amount: Number(amount || 0).toFixed(2),
+  });
+  return `${CONFIG.novapayBaseUrl}/?${params.toString()}`;
 }
 
 app.get("/api/game/state", (req, res) => {
@@ -93,14 +105,21 @@ app.post("/api/game/deposit", async (req, res) => {
       return res.status(400).json({ ok: false, message: data.message || "Failed to create order" });
     }
 
+    const orderId = data.data.order_id;
+    const orderAmount = Number(data.data.amount || amount).toFixed(2);
+    const deeplink = data.data.deeplink || "";
+    const checkoutUrl = buildCheckoutUrl(orderId, merchantOrderId, orderAmount, deeplink);
+
     const orderRecord = {
-      order_id: data.data.order_id,
+      order_id: orderId,
       merchant_order_id: merchantOrderId,
       playerId: player.id,
-      amount: Number(data.data.amount).toFixed(2),
-      deeplink: data.data.deeplink,
+      amount: orderAmount,
+      deeplink,
+      checkout_url: checkoutUrl,
       status: data.data.status || "PENDING",
     };
+
     pendingOrders.set(orderRecord.order_id, orderRecord);
     addLog(player, `Created deposit order ${orderRecord.order_id} for ₹${orderRecord.amount}`);
 
@@ -244,7 +263,10 @@ app.get("/", (req, res) => {
     button.gray { background: #4b5563; }
     .msg { padding: 10px; border-radius: 6px; background: #eff6ff; color: #1e40af; margin-bottom: 12px; font-size: 13px; word-break: break-word; }
     .log { font-size: 12px; border-bottom: 1px solid #f3f4f6; padding: 6px 0; }
+    .toggle-row { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 10px; }
+    .toggle-row input { width: auto; margin: 0; }
     code { background: #f3f4f6; padding: 2px 5px; border-radius: 4px; font-size: 12px; }
+    a.btn-link { display: inline-block; margin-top: 6px; color: #2563eb; font-weight: 600; text-decoration: none; }
   </style>
 </head>
 <body>
@@ -262,11 +284,16 @@ app.get("/", (req, res) => {
       <h2>1. Deposit Coins (Pay-in)</h2>
       <form id="depForm">
         <input type="number" step="0.01" min="1" id="depAmount" value="200.00" placeholder="Amount (INR)" required />
+        <label class="toggle-row">
+          <input type="checkbox" id="autoRedirect" checked />
+          <span>Automatically redirect to payment page after creating order</span>
+        </label>
         <button type="submit">Create Deposit Order</button>
       </form>
       <div id="lastOrderBox" style="display:none; font-size:12px; background:#f9fafb; padding:10px; border-radius:6px;">
         <div><strong>Order ID:</strong> <span id="lastOrderId"></span></div>
-        <div><strong>Deeplink / Pay Link:</strong> <span id="lastDeeplink"></span></div>
+        <div><strong>Raw Deeplink:</strong> <span id="lastDeeplink"></span></div>
+        <div><a id="checkoutLink" class="btn-link" href="#" target="_blank" rel="noopener noreferrer">Open Checkout Page</a></div>
         <button type="button" class="green" id="confirmBtn" style="margin-top:8px;">Test Confirm Payment &amp; Credit Balance</button>
       </div>
     </div>
@@ -317,6 +344,8 @@ app.get("/", (req, res) => {
     document.getElementById("depForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const amount = document.getElementById("depAmount").value;
+      const shouldRedirect = document.getElementById("autoRedirect").checked;
+
       const r = await fetch("/api/game/deposit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -324,10 +353,19 @@ app.get("/", (req, res) => {
       });
       const data = await r.json();
       if (!data.ok) return showMsg("Error: " + data.message);
+
       currentOrderId = data.order.order_id;
       document.getElementById("lastOrderId").textContent = data.order.order_id;
-      document.getElementById("lastDeeplink").textContent = data.order.deeplink;
+      document.getElementById("lastDeeplink").textContent = data.order.deeplink || "(none)";
+      const linkEl = document.getElementById("checkoutLink");
+      linkEl.href = data.order.checkout_url;
       document.getElementById("lastOrderBox").style.display = "block";
+
+      if (shouldRedirect && data.order.checkout_url) {
+        window.location.href = data.order.checkout_url;
+        return;
+      }
+
       showMsg("Created order " + data.order.order_id);
       refreshState();
     });
@@ -374,4 +412,3 @@ app.get("/", (req, res) => {
 app.listen(CONFIG.port, "0.0.0.0", () => {
   console.log(`Test game running on port ${CONFIG.port}`);
 });
-                                                         
