@@ -4,6 +4,8 @@ const crypto = require("crypto");
 const app = express();
 app.use(express.json());
 
+const BUILD_TAG = "v2-redirect";
+
 const CONFIG = {
   port: process.env.PORT || 4000,
   novapayBaseUrl: (process.env.NOVAPAY_BASE_URL || "https://novapay-upi-gateway.onrender.com").replace(/\/+$/, ""),
@@ -12,7 +14,6 @@ const CONFIG = {
   gameBaseUrl: (process.env.GAME_BASE_URL || "").replace(/\/+$/, ""),
 };
 
-// In-memory test store (resets on restart—good for testing)
 const players = {
   PLR_101: {
     id: "PLR_101",
@@ -22,7 +23,7 @@ const players = {
   },
 };
 
-const pendingOrders = new Map(); // order_id -> { playerId, amount, merchantOrderId, status, deeplink, checkoutUrl }
+const pendingOrders = new Map();
 const processedKeys = new Set();
 
 function addLog(player, message) {
@@ -46,7 +47,7 @@ function verifySignature(payload, secret) {
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(payload.sign)));
 }
 
-function buildCheckoutUrl(orderId, merchantOrderId, amount, deeplink) {
+function resolvePaymentTarget(orderId, merchantOrderId, amount, deeplink) {
   if (deeplink && /^https?:\/\//i.test(deeplink)) {
     return deeplink;
   }
@@ -63,6 +64,7 @@ app.get("/api/game/state", (req, res) => {
   const player = players[playerId] || players.PLR_101;
   res.json({
     ok: true,
+    build: BUILD_TAG,
     player,
     orders: Array.from(pendingOrders.values()).filter((o) => o.playerId === player.id).slice(0, 15),
     config: {
@@ -108,7 +110,7 @@ app.post("/api/game/deposit", async (req, res) => {
     const orderId = data.data.order_id;
     const orderAmount = Number(data.data.amount || amount).toFixed(2);
     const deeplink = data.data.deeplink || "";
-    const checkoutUrl = buildCheckoutUrl(orderId, merchantOrderId, orderAmount, deeplink);
+    const redirectUrl = resolvePaymentTarget(orderId, merchantOrderId, orderAmount, deeplink);
 
     const orderRecord = {
       order_id: orderId,
@@ -116,12 +118,12 @@ app.post("/api/game/deposit", async (req, res) => {
       playerId: player.id,
       amount: orderAmount,
       deeplink,
-      checkout_url: checkoutUrl,
+      redirect_url: redirectUrl,
       status: data.data.status || "PENDING",
     };
 
     pendingOrders.set(orderRecord.order_id, orderRecord);
-    addLog(player, `Created deposit order ${orderRecord.order_id} for ₹${orderRecord.amount}`);
+    addLog(player, `Created order ${orderRecord.order_id} (₹${orderRecord.amount}) -> ${redirectUrl}`);
 
     return res.json({ ok: true, order: orderRecord });
   } catch (err) {
@@ -207,7 +209,6 @@ app.post("/api/game/withdraw", async (req, res) => {
       return res.status(400).json({ ok: false, message: "Insufficient game wallet balance" });
     }
 
-    // Lock balance locally first
     player.walletBalance = Number((player.walletBalance - amt).toFixed(2));
     const referenceId = `WDR_${player.id}_${Date.now()}`;
 
@@ -229,7 +230,6 @@ app.post("/api/game/withdraw", async (req, res) => {
 
     const data = await r.json();
     if (!r.ok || data.code !== 200) {
-      // Refund locked balance on failure
       player.walletBalance = Number((player.walletBalance + amt).toFixed(2));
       addLog(player, `Payout failed (refunded ₹${amt.toFixed(2)}): ${data.message || "Error"}`);
       return res.status(400).json({ ok: false, message: data.message || "Payout failed" });
@@ -242,14 +242,14 @@ app.post("/api/game/withdraw", async (req, res) => {
   }
 });
 
-// Simple Test Game UI
 app.get("/", (req, res) => {
+  res.set("Cache-Control", "no-store");
   res.type("html").send(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NovaPay Test Game</title>
+  <title>NovaPay Test Game (${BUILD_TAG})</title>
   <style>
     body { font-family: Arial, sans-serif; background: #f3f4f6; margin: 0; padding: 16px; color: #111827; }
     .wrap { max-width: 680px; margin: 0 auto; }
@@ -266,13 +266,12 @@ app.get("/", (req, res) => {
     .toggle-row { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 10px; }
     .toggle-row input { width: auto; margin: 0; }
     code { background: #f3f4f6; padding: 2px 5px; border-radius: 4px; font-size: 12px; }
-    a.btn-link { display: inline-block; margin-top: 6px; color: #2563eb; font-weight: 600; text-decoration: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>Test Game Wallet (PLR_101)</h1>
+      <h1>Test Game Wallet (PLR_101) <small style="font-size:12px;color:#6b7280;">[${BUILD_TAG}]</small></h1>
       <div>Game Wallet Balance</div>
       <div class="bal" id="balance">₹0.00</div>
       <div style="margin-top:8px; font-size:12px; color:#6b7280;" id="metaInfo"></div>
@@ -286,14 +285,14 @@ app.get("/", (req, res) => {
         <input type="number" step="0.01" min="1" id="depAmount" value="200.00" placeholder="Amount (INR)" required />
         <label class="toggle-row">
           <input type="checkbox" id="autoRedirect" checked />
-          <span>Automatically redirect to payment page after creating order</span>
+          <span>Redirect to payment page immediately on order create</span>
         </label>
         <button type="submit">Create Deposit Order</button>
       </form>
       <div id="lastOrderBox" style="display:none; font-size:12px; background:#f9fafb; padding:10px; border-radius:6px;">
         <div><strong>Order ID:</strong> <span id="lastOrderId"></span></div>
-        <div><strong>Raw Deeplink:</strong> <span id="lastDeeplink"></span></div>
-        <div><a id="checkoutLink" class="btn-link" href="#" target="_blank" rel="noopener noreferrer">Open Checkout Page</a></div>
+        <div><strong>Deeplink:</strong> <span id="lastDeeplink"></span></div>
+        <div><strong>Redirect Target:</strong> <span id="lastTarget"></span></div>
         <button type="button" class="green" id="confirmBtn" style="margin-top:8px;">Test Confirm Payment &amp; Credit Balance</button>
       </div>
     </div>
@@ -330,12 +329,12 @@ app.get("/", (req, res) => {
     }
 
     async function refreshState() {
-      const r = await fetch("/api/game/state?player_id=PLR_101");
+      const r = await fetch("/api/game/state?player_id=PLR_101&_=" + Date.now(), { cache: "no-store" });
       const data = await r.json();
       if (!data.ok) return;
       document.getElementById("balance").textContent = "₹" + Number(data.player.walletBalance).toFixed(2);
       document.getElementById("metaInfo").innerHTML =
-        "Gateway: <code>" + data.config.novapayBaseUrl + "</code> | Webhook: <code>" + data.config.webhookUrl + "</code>";
+        "Build: <code>" + data.build + "</code> | Gateway: <code>" + data.config.novapayBaseUrl + "</code>";
       document.getElementById("logs").innerHTML = (data.player.logs || [])
         .map((l) => "<div class='log'>[" + l.time + "] " + l.message + "</div>")
         .join("") || "<div class='log'>No activity yet.</div>";
@@ -357,12 +356,11 @@ app.get("/", (req, res) => {
       currentOrderId = data.order.order_id;
       document.getElementById("lastOrderId").textContent = data.order.order_id;
       document.getElementById("lastDeeplink").textContent = data.order.deeplink || "(none)";
-      const linkEl = document.getElementById("checkoutLink");
-      linkEl.href = data.order.checkout_url;
+      document.getElementById("lastTarget").textContent = data.order.redirect_url || "(none)";
       document.getElementById("lastOrderBox").style.display = "block";
 
-      if (shouldRedirect && data.order.checkout_url) {
-        window.location.href = data.order.checkout_url;
+      if (shouldRedirect && data.order.redirect_url) {
+        window.location.assign(data.order.redirect_url);
         return;
       }
 
@@ -410,5 +408,5 @@ app.get("/", (req, res) => {
 });
 
 app.listen(CONFIG.port, "0.0.0.0", () => {
-  console.log(`Test game running on port ${CONFIG.port}`);
+  console.log(`Test game (${BUILD_TAG}) running on port ${CONFIG.port}`);
 });
